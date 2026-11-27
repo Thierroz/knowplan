@@ -896,6 +896,12 @@
       font-weight: 700;
       cursor: pointer;
       font-family: inherit;
+      transition: opacity .15s;
+    }
+
+    #gipfel-pop-btn:disabled {
+      opacity: .5;
+      cursor: not-allowed;
     }
 
     /* Activities settings modal */
@@ -1087,16 +1093,25 @@
       transform: translateX(-50%) translateY(60px);
       background: var(--surface2);
       border: 1px solid var(--border);
-      border-radius: 40px;
+      border-radius: 22px;
       padding: 11px 22px;
       font-size: .85rem;
       font-weight: 500;
       opacity: 0;
       pointer-events: none;
-      white-space: nowrap;
+      max-width: calc(100vw - 32px);
+      white-space: normal;
+      text-align: center;
       transition: transform .3s cubic-bezier(.34, 1.56, .64, 1), opacity .3s;
       box-shadow: 0 8px 30px rgba(0, 0, 0, .5);
       z-index: 9999;
+    }
+
+    #toast.warn {
+      background: #fff7ed;
+      border-color: rgba(234, 88, 12, .6);
+      color: #9a3412;
+      font-weight: 600;
     }
 
     #toast.show {
@@ -1382,7 +1397,7 @@
       <img class="logo-img" src="icon-512.png" alt="" />
       <div style="display: flex; flex-direction: column; line-height: 1.1;">
         <span id="app-title">KnowPlan</span>
-        <span style="font-size: 0.55rem; color: var(--muted); font-weight: 500;">V 1.1 (29.06.2026)</span>
+        <span style="font-size: 0.55rem; color: var(--muted); font-weight: 500;">V 1.2 (27.11.2026)</span>
       </div>
     </div>
     <div id="week-nav">
@@ -1566,7 +1581,7 @@
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js';
     import {
       getFirestore, doc, setDoc, updateDoc, onSnapshot,
-      getDoc, getDocFromServer, deleteField
+      getDoc, getDocFromServer, deleteField, runTransaction
     }
       from 'https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js';
 
@@ -1588,10 +1603,18 @@
 
     // ── Helpers ──────────────────────────────────────────────────────
     const $ = id => document.getElementById(id);
+    let toastTimer = null;
 
-    function showToast(msg, ms = 2600) {
-      const t = $('toast'); t.textContent = msg; t.classList.add('show');
-      setTimeout(() => t.classList.remove('show'), ms);
+    function showToast(msg, ms = 2600, warn = false) {
+      const t = $('toast');
+      if (toastTimer) clearTimeout(toastTimer);
+      t.textContent = msg;
+      t.classList.toggle('warn', warn);
+      t.classList.add('show');
+      toastTimer = setTimeout(() => {
+        t.classList.remove('show');
+        toastTimer = null;
+      }, ms);
     }
 
     /** ISO week key: "2026-W18" */
@@ -2234,21 +2257,166 @@
       }
     });
 
-    // ── Gipfel popover ───────────────────────────────────────────────
-    let gipfelCtx = null;
+    // ── Gipfel popover & race-condition protection ───────────────────
+    let gipfelCtx = null; // { weekKey, dayIdx, count, saving }
     let dragPayload = null; // { activity, activityLabel } for same-page DnD
+
+    function memberDisplayName(id) {
+      const m = MEMBERS.find(x => x.id === id);
+      return m ? m.name : id;
+    }
+
+    function isKgbEntry(e) {
+      const text = ((e?.activity || '') + ' ' + (e?.activityLabel || '')).toLowerCase();
+      return text.includes('kgb') && !text.includes('nogipfel');
+    }
+
+    function countKgbForDay(data, dayIdx) {
+      return Object.values((data && data[`d${dayIdx}_morning`]) || {}).filter(isKgbEntry).length;
+    }
+
     function closeGipfelPop() {
       $('gipfel-pop').classList.remove('open');
       gipfelCtx = null;
     }
+
+    function syncOpenGipfelPop() {
+      if (!gipfelCtx || !$('gipfel-pop').classList.contains('open')) return;
+      if (gipfelCtx.weekKey !== currentWeekKey) {
+        closeGipfelPop();
+        return;
+      }
+      const { dayIdx, saving } = gipfelCtx;
+      const liveGipfel = weekData[`gipfel_d${dayIdx}`];
+      if (liveGipfel) {
+        if (!saving) {
+          closeGipfelPop();
+          if (liveGipfel.by !== myName) {
+            showToast(`⚠️ ${memberDisplayName(liveGipfel.by)} hat gerade den Gipfeldienst übernommen!`, 5000, true);
+          }
+        }
+        return;
+      }
+      const liveCount = countKgbForDay(weekData, dayIdx);
+      if (liveCount === 0 && !saving) {
+        closeGipfelPop();
+        showToast('Kein Gipfelbedarf mehr für diesen Tag');
+      } else if (liveCount > 0 && !saving) {
+        gipfelCtx.count = liveCount;
+        if (!$('gipfel-pop-btn').disabled) {
+          $('gipfel-pop-label').textContent = `Gipfeldienst (${liveCount}) als erledigt markieren?`;
+        }
+      }
+    }
+
+    async function openGipfelPop(anchorEl, dayIdx, initialCount) {
+      const pop = $('gipfel-pop');
+      if (pop.classList.contains('open') && gipfelCtx && gipfelCtx.dayIdx === dayIdx) {
+        closeGipfelPop();
+        return;
+      }
+      const weekKey = currentWeekKey;
+      gipfelCtx = { weekKey, dayIdx, count: initialCount, saving: false };
+
+      const labelEl = $('gipfel-pop-label');
+      const btnEl = $('gipfel-pop-btn');
+      labelEl.textContent = 'Aktueller Stand wird geprüft…';
+      btnEl.textContent = 'Prüfe…';
+      btnEl.disabled = true;
+
+      pop.classList.add('open');
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const clampPop = () => {
+        pop.style.top = (anchorRect.bottom + 6) + 'px';
+        pop.style.left = Math.min(Math.max(8, anchorRect.left), window.innerWidth - pop.offsetWidth - 8) + 'px';
+      };
+      clampPop();
+
+      try {
+        const snap = await getDocFromServer(doc(db, 'weeks', weekKey));
+        if (!gipfelCtx || gipfelCtx.weekKey !== weekKey || gipfelCtx.dayIdx !== dayIdx) return;
+
+        const freshData = snap.exists() ? snap.data() : {};
+        if (currentWeekKey === weekKey) {
+          weekData = freshData;
+          renderGrid();
+        }
+
+        const existing = freshData[`gipfel_d${dayIdx}`];
+        if (existing) {
+          closeGipfelPop();
+          showToast(`⚠️ Bereits erledigt! ${memberDisplayName(existing.by)} hat den Gipfeldienst schon übernommen.`, 5000, true);
+          return;
+        }
+
+        const freshCount = countKgbForDay(freshData, dayIdx);
+        if (freshCount === 0) {
+          closeGipfelPop();
+          showToast('Kein Gipfelbedarf mehr für diesen Tag');
+          return;
+        }
+
+        gipfelCtx.count = freshCount;
+        labelEl.textContent = `Gipfeldienst (${freshCount}) als erledigt markieren?`;
+        btnEl.textContent = 'Gipfelerfüllt';
+        btnEl.disabled = false;
+        clampPop();
+      } catch (err) {
+        console.warn('Server check failed:', err);
+        if (!gipfelCtx || gipfelCtx.weekKey !== weekKey || gipfelCtx.dayIdx !== dayIdx) return;
+        labelEl.textContent = '⚠️ Offline — aktueller Stand kann nicht geprüft werden.';
+        btnEl.textContent = 'Gipfelerfüllt';
+        btnEl.disabled = true;
+        clampPop();
+      }
+    }
+
     $('gipfel-pop-btn').addEventListener('click', async () => {
       if (!myName) { closeGipfelPop(); showPrompt(); return; }
-      if (!gipfelCtx) return;
-      const { dayIdx, count } = gipfelCtx;
-      closeGipfelPop();
+      if (myName === VISITOR_ID) { closeGipfelPop(); return; }
+      if (!gipfelCtx || gipfelCtx.saving) return;
+
+      const { weekKey, dayIdx, count: fallbackCount } = gipfelCtx;
+      const btn = $('gipfel-pop-btn');
+      if (btn.disabled) return;
+
+      gipfelCtx.saving = true;
+      btn.disabled = true;
+      btn.textContent = 'Speichern…';
+
       const field = `gipfel_d${dayIdx}`;
-      try { await updateDoc(weekRef(), { [field]: { by: myName, count } }); }
-      catch { await setDoc(weekRef(), { [field]: { by: myName, count } }, { merge: true }); }
+      const ref = doc(db, 'weeks', weekKey);
+
+      try {
+        const result = await runTransaction(db, async tx => {
+          const snap = await tx.get(ref);
+          const data = snap.exists() ? snap.data() : {};
+          if (data[field]) {
+            return { already: data[field], data };
+          }
+          const freshCount = countKgbForDay(data, dayIdx) || fallbackCount;
+          const payload = { by: myName, count: freshCount };
+          if (snap.exists()) {
+            tx.update(ref, { [field]: payload });
+          } else {
+            tx.set(ref, { [field]: payload }, { merge: true });
+          }
+          return { saved: payload };
+        });
+
+        closeGipfelPop();
+        if (result.already) {
+          if (currentWeekKey === weekKey) {
+            weekData = result.data;
+            renderGrid();
+          }
+          showToast(`⚠️ Stopp! ${memberDisplayName(result.already.by)} hat den Gipfeldienst bereits übernommen!`, 5000, true);
+        }
+      } catch (err) {
+        console.error(err);
+        closeGipfelPop();
+        showToast('⚠️ Speichern fehlgeschlagen — bitte Verbindung prüfen', 4000, true);
+      }
     });
     document.addEventListener('click', e => {
       const pop = $('gipfel-pop');
@@ -2260,17 +2428,43 @@
 
     function subscribeWeek() {
       if (unsubscribe) unsubscribe();
+      closeGipfelPop();
       weekData = {};
       renderGrid();
       updateWeekLabel();
       unsubscribe = onSnapshot(weekRef(), snap => {
         weekData = snap.exists() ? snap.data() : {};
+        syncOpenGipfelPop();
         renderGrid();
       }, err => {
         console.error(err);
         showToast('Laden fehlgeschlagen — Firebase-Konfiguration prüfen');
       });
     }
+
+    // Refresh immediately from server when mobile app/tab returns to foreground
+    let lastServerRefresh = 0;
+    async function refreshWeekFromServer() {
+      const now = Date.now();
+      if (now - lastServerRefresh < 1500) return;
+      lastServerRefresh = now;
+      const targetWeek = currentWeekKey;
+      try {
+        const snap = await getDocFromServer(doc(db, 'weeks', targetWeek));
+        if (currentWeekKey !== targetWeek) return;
+        weekData = snap.exists() ? snap.data() : {};
+        syncOpenGipfelPop();
+        renderGrid();
+      } catch {
+        // Ignore transient offline errors on wakeup; onSnapshot will reconnect
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshWeekFromServer();
+    });
+    window.addEventListener('focus', refreshWeekFromServer);
+    window.addEventListener('pageshow', e => { if (e.persisted) refreshWeekFromServer(); });
+    window.addEventListener('online', refreshWeekFromServer);
 
     // ── Activity Picker ─────────────────────────────────────────────────
     let pickerCleanup = null;
@@ -2441,12 +2635,7 @@
         const dayIdx = di + 1;
         const d = new Date(mon); d.setUTCDate(mon.getUTCDate() + di);
         const isToday = isThisWeek && dayIdx === (todayDay || 7);
-        const isKgb = e => {
-          const text = ((e?.activity || '') + ' ' + (e?.activityLabel || '')).toLowerCase();
-          return text.includes('kgb') && !text.includes('nogipfel');
-        };
-        const kgbCount =
-          Object.values(weekData[`d${dayIdx}_morning`] || {}).filter(isKgb).length;
+        const kgbCount = countKgbForDay(weekData, dayIdx);
         const gipfelData = weekData[`gipfel_d${dayIdx}`];
 
         const head = document.createElement('div');
@@ -2457,18 +2646,21 @@
 
         if (gipfelData) {
           const badge = document.createElement('div');
+          const byName = memberDisplayName(gipfelData.by);
           if (gipfelData.count !== kgbCount && kgbCount > 0) {
             // Discrepancy: count was registered but KGB morning total has changed
             badge.className = 'gipfel-badge discrepancy';
-            badge.innerHTML = `⚠️ Gipfeldiskrepanz!<br>${gipfelData.by} bought ${gipfelData.count} but ${kgbCount} KGB today`;
+            badge.innerHTML = `⚠️ Gipfeldiskrepanz!<br>${byName} bought ${gipfelData.count} but ${kgbCount} KGB today`;
             badge.title = 'Click to undo';
           } else {
             badge.className = 'gipfel-badge fulfilled';
-            badge.innerHTML = `Gipfelstand = ${gipfelData.count}<br>Danke ${gipfelData.by}`;
+            badge.innerHTML = `Gipfelstand = ${gipfelData.count}<br>Danke ${byName}`;
             badge.title = 'Click to undo';
           }
           badge.addEventListener('click', async e => {
             e.stopPropagation();
+            if (!myName) { showPrompt(); return; }
+            if (myName === VISITOR_ID) return;
             try { await updateDoc(weekRef(), { [`gipfel_d${dayIdx}`]: deleteField() }); }
             catch (err) { console.error(err); showToast('⚠️ Rückgängig machen fehlgeschlagen'); }
           });
@@ -2480,12 +2672,8 @@
           badge.addEventListener('click', e => {
             e.stopPropagation();
             if (!myName) { showPrompt(); return; }
-            gipfelCtx = { dayIdx, count: kgbCount };
-            const pop = $('gipfel-pop');
-            const r = badge.getBoundingClientRect();
-            pop.style.top = (r.bottom + 6) + 'px';
-            pop.style.left = Math.max(8, r.left) + 'px';
-            pop.classList.toggle('open');
+            if (myName === VISITOR_ID) return;
+            openGipfelPop(badge, dayIdx, kgbCount);
           });
           head.appendChild(badge);
         }
