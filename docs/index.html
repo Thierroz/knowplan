@@ -907,6 +907,10 @@
       transition: opacity .15s;
     }
 
+    #gipfel-pop-btn.undo {
+      background: linear-gradient(135deg, #ef4444, #b91c1c);
+    }
+
     #gipfel-pop-btn:disabled {
       opacity: .5;
       cursor: not-allowed;
@@ -2266,12 +2270,16 @@
     });
 
     // ── Gipfel popover & race-condition protection ───────────────────
-    let gipfelCtx = null; // { weekKey, dayIdx, count, saving }
+    let gipfelCtx = null; // { mode: 'fulfill'|'undo', weekKey, dayIdx, count, saving }
     let dragPayload = null; // { activity, activityLabel } for same-page DnD
 
-    function memberDisplayName(id) {
+    function memberDisplayName(id, fallbackName = '') {
       const m = MEMBERS.find(x => x.id === id);
-      return m ? m.name : id;
+      return m ? m.name : (fallbackName || id);
+    }
+
+    function gipfelByName(g) {
+      return g ? memberDisplayName(g.by, g.byName) : '';
     }
 
     function isKgbEntry(e) {
@@ -2285,6 +2293,7 @@
 
     function closeGipfelPop() {
       $('gipfel-pop').classList.remove('open');
+      $('gipfel-pop-btn').classList.remove('undo');
       gipfelCtx = null;
     }
 
@@ -2294,13 +2303,21 @@
         closeGipfelPop();
         return;
       }
-      const { dayIdx, saving } = gipfelCtx;
+      const { mode, dayIdx, saving } = gipfelCtx;
       const liveGipfel = weekData[`gipfel_d${dayIdx}`];
+
+      if (mode === 'undo') {
+        if ((!liveGipfel || liveGipfel.by !== myName) && !saving) {
+          closeGipfelPop();
+        }
+        return;
+      }
+
       if (liveGipfel) {
         if (!saving) {
           closeGipfelPop();
           if (liveGipfel.by !== myName) {
-            showToast(`⚠️ ${memberDisplayName(liveGipfel.by)} hat gerade den Gipfeldienst übernommen!`, 5000, true);
+            showToast(`⚠️ ${gipfelByName(liveGipfel)} hat gerade den Gipfeldienst übernommen!`, 5000, true);
           }
         }
         return;
@@ -2317,19 +2334,41 @@
       }
     }
 
+    function openGipfelUndoPop(anchorEl, dayIdx) {
+      const pop = $('gipfel-pop');
+      if (pop.classList.contains('open') && gipfelCtx && gipfelCtx.mode === 'undo' && gipfelCtx.dayIdx === dayIdx) {
+        closeGipfelPop();
+        return;
+      }
+      gipfelCtx = { mode: 'undo', weekKey: currentWeekKey, dayIdx, count: 0, saving: false };
+
+      const labelEl = $('gipfel-pop-label');
+      const btnEl = $('gipfel-pop-btn');
+      labelEl.textContent = 'Deinen Gipfelstand wirklich zurücksetzen?';
+      btnEl.textContent = 'Zurücksetzen';
+      btnEl.classList.add('undo');
+      btnEl.disabled = false;
+
+      pop.classList.add('open');
+      const r = anchorEl.getBoundingClientRect();
+      pop.style.top = (r.bottom + 6) + 'px';
+      pop.style.left = Math.min(Math.max(8, r.left), window.innerWidth - pop.offsetWidth - 8) + 'px';
+    }
+
     async function openGipfelPop(anchorEl, dayIdx, initialCount) {
       const pop = $('gipfel-pop');
-      if (pop.classList.contains('open') && gipfelCtx && gipfelCtx.dayIdx === dayIdx) {
+      if (pop.classList.contains('open') && gipfelCtx && gipfelCtx.mode === 'fulfill' && gipfelCtx.dayIdx === dayIdx) {
         closeGipfelPop();
         return;
       }
       const weekKey = currentWeekKey;
-      gipfelCtx = { weekKey, dayIdx, count: initialCount, saving: false };
+      gipfelCtx = { mode: 'fulfill', weekKey, dayIdx, count: initialCount, saving: false };
 
       const labelEl = $('gipfel-pop-label');
       const btnEl = $('gipfel-pop-btn');
       labelEl.textContent = 'Aktueller Stand wird geprüft…';
       btnEl.textContent = 'Prüfe…';
+      btnEl.classList.remove('undo');
       btnEl.disabled = true;
 
       pop.classList.add('open');
@@ -2342,7 +2381,7 @@
 
       try {
         const snap = await getDocFromServer(doc(db, 'weeks', weekKey));
-        if (!gipfelCtx || gipfelCtx.weekKey !== weekKey || gipfelCtx.dayIdx !== dayIdx) return;
+        if (!gipfelCtx || gipfelCtx.mode !== 'fulfill' || gipfelCtx.weekKey !== weekKey || gipfelCtx.dayIdx !== dayIdx) return;
 
         const freshData = snap.exists() ? snap.data() : {};
         if (currentWeekKey === weekKey) {
@@ -2353,7 +2392,7 @@
         const existing = freshData[`gipfel_d${dayIdx}`];
         if (existing) {
           closeGipfelPop();
-          showToast(`⚠️ Bereits erledigt! ${memberDisplayName(existing.by)} hat den Gipfeldienst schon übernommen.`, 5000, true);
+          showToast(`⚠️ Bereits erledigt! ${gipfelByName(existing)} hat den Gipfeldienst schon übernommen.`, 5000, true);
           return;
         }
 
@@ -2371,7 +2410,7 @@
         clampPop();
       } catch (err) {
         console.warn('Server check failed:', err);
-        if (!gipfelCtx || gipfelCtx.weekKey !== weekKey || gipfelCtx.dayIdx !== dayIdx) return;
+        if (!gipfelCtx || gipfelCtx.mode !== 'fulfill' || gipfelCtx.weekKey !== weekKey || gipfelCtx.dayIdx !== dayIdx) return;
         labelEl.textContent = '⚠️ Offline — aktueller Stand kann nicht geprüft werden.';
         btnEl.textContent = 'Gipfelerfüllt';
         btnEl.disabled = true;
@@ -2384,17 +2423,40 @@
       if (myName === VISITOR_ID) { closeGipfelPop(); return; }
       if (!gipfelCtx || gipfelCtx.saving) return;
 
-      const { weekKey, dayIdx, count: fallbackCount } = gipfelCtx;
+      const { mode, weekKey, dayIdx, count: fallbackCount } = gipfelCtx;
       const btn = $('gipfel-pop-btn');
       if (btn.disabled) return;
 
       gipfelCtx.saving = true;
       btn.disabled = true;
-      btn.textContent = 'Speichern…';
-
       const field = `gipfel_d${dayIdx}`;
       const ref = doc(db, 'weeks', weekKey);
 
+      if (mode === 'undo') {
+        btn.textContent = 'Zurücksetzen…';
+        try {
+          const res = await runTransaction(db, async tx => {
+            const snap = await tx.get(ref);
+            if (!snap.exists()) return { ok: true };
+            const cur = snap.data()[field];
+            if (!cur) return { ok: true };
+            if (cur.by !== myName) return { blocked: cur };
+            tx.update(ref, { [field]: deleteField() });
+            return { ok: true };
+          });
+          closeGipfelPop();
+          if (res.blocked) {
+            showToast(`Nur ${gipfelByName(res.blocked)} kann diesen Gipfelstand zurücksetzen`, 3500, true);
+          }
+        } catch (err) {
+          console.error(err);
+          closeGipfelPop();
+          showToast('⚠️ Rückgängig machen fehlgeschlagen', 3500, true);
+        }
+        return;
+      }
+
+      btn.textContent = 'Speichern…';
       try {
         const result = await runTransaction(db, async tx => {
           const snap = await tx.get(ref);
@@ -2403,7 +2465,7 @@
             return { already: data[field], data };
           }
           const freshCount = countKgbForDay(data, dayIdx) || fallbackCount;
-          const payload = { by: myName, count: freshCount };
+          const payload = { by: myName, byName: memberDisplayName(myName), count: freshCount };
           if (snap.exists()) {
             tx.update(ref, { [field]: payload });
           } else {
@@ -2418,7 +2480,7 @@
             weekData = result.data;
             renderGrid();
           }
-          showToast(`⚠️ Stopp! ${memberDisplayName(result.already.by)} hat den Gipfeldienst bereits übernommen!`, 5000, true);
+          showToast(`⚠️ Stopp! ${gipfelByName(result.already)} hat den Gipfeldienst bereits übernommen!`, 5000, true);
         }
       } catch (err) {
         console.error(err);
@@ -2654,7 +2716,7 @@
 
         if (gipfelData) {
           const badge = document.createElement('div');
-          const byName = memberDisplayName(gipfelData.by);
+          const byName = gipfelByName(gipfelData);
           const isMineGipfel = Boolean(myName && myName !== VISITOR_ID && gipfelData.by === myName);
           const undoCls = isMineGipfel ? ' can-undo' : '';
           if (gipfelData.count !== kgbCount && kgbCount > 0) {
@@ -2666,7 +2728,7 @@
             badge.innerHTML = `Gipfelstand = ${gipfelData.count}<br>Danke ${byName}`;
           }
           badge.title = isMineGipfel ? 'Klicken zum Zurücksetzen' : `Eingetragen von ${byName}`;
-          badge.addEventListener('click', async e => {
+          badge.addEventListener('click', e => {
             e.stopPropagation();
             if (!myName) { showPrompt(); return; }
             if (myName === VISITOR_ID) return;
@@ -2674,25 +2736,7 @@
               showToast(`Nur ${byName} kann diesen Gipfelstand zurücksetzen`);
               return;
             }
-            const field = `gipfel_d${dayIdx}`;
-            const ref = weekRef();
-            try {
-              const res = await runTransaction(db, async tx => {
-                const snap = await tx.get(ref);
-                if (!snap.exists()) return { ok: true };
-                const cur = snap.data()[field];
-                if (!cur) return { ok: true };
-                if (cur.by !== myName) return { blockedBy: cur.by };
-                tx.update(ref, { [field]: deleteField() });
-                return { ok: true };
-              });
-              if (res.blockedBy) {
-                showToast(`Nur ${memberDisplayName(res.blockedBy)} kann diesen Gipfelstand zurücksetzen`, 3500, true);
-              }
-            } catch (err) {
-              console.error(err);
-              showToast('⚠️ Rückgängig machen fehlgeschlagen');
-            }
+            openGipfelUndoPop(badge, dayIdx);
           });
           head.appendChild(badge);
         } else if (kgbCount > 0) {
