@@ -761,10 +761,14 @@
       background: rgba(34, 197, 94, .12);
       border-color: rgba(34, 197, 94, .5);
       color: #15803d;
+      cursor: default;
+    }
+
+    .gipfel-badge.fulfilled.can-undo {
       cursor: pointer;
     }
 
-    .gipfel-badge.fulfilled:hover {
+    .gipfel-badge.fulfilled.can-undo:hover {
       background: rgba(34, 197, 94, .2);
     }
 
@@ -772,10 +776,14 @@
       background: rgba(251, 146, 60, .14);
       border-color: rgba(251, 146, 60, .55);
       color: #c2410c;
+      cursor: default;
+    }
+
+    .gipfel-badge.discrepancy.can-undo {
       cursor: pointer;
     }
 
-    .gipfel-badge.discrepancy:hover {
+    .gipfel-badge.discrepancy.can-undo:hover {
       background: rgba(251, 146, 60, .22);
     }
 
@@ -2647,22 +2655,44 @@
         if (gipfelData) {
           const badge = document.createElement('div');
           const byName = memberDisplayName(gipfelData.by);
+          const isMineGipfel = Boolean(myName && myName !== VISITOR_ID && gipfelData.by === myName);
+          const undoCls = isMineGipfel ? ' can-undo' : '';
           if (gipfelData.count !== kgbCount && kgbCount > 0) {
             // Discrepancy: count was registered but KGB morning total has changed
-            badge.className = 'gipfel-badge discrepancy';
+            badge.className = 'gipfel-badge discrepancy' + undoCls;
             badge.innerHTML = `⚠️ Gipfeldiskrepanz!<br>${byName} bought ${gipfelData.count} but ${kgbCount} KGB today`;
-            badge.title = 'Click to undo';
           } else {
-            badge.className = 'gipfel-badge fulfilled';
+            badge.className = 'gipfel-badge fulfilled' + undoCls;
             badge.innerHTML = `Gipfelstand = ${gipfelData.count}<br>Danke ${byName}`;
-            badge.title = 'Click to undo';
           }
+          badge.title = isMineGipfel ? 'Klicken zum Zurücksetzen' : `Eingetragen von ${byName}`;
           badge.addEventListener('click', async e => {
             e.stopPropagation();
             if (!myName) { showPrompt(); return; }
             if (myName === VISITOR_ID) return;
-            try { await updateDoc(weekRef(), { [`gipfel_d${dayIdx}`]: deleteField() }); }
-            catch (err) { console.error(err); showToast('⚠️ Rückgängig machen fehlgeschlagen'); }
+            if (gipfelData.by !== myName) {
+              showToast(`Nur ${byName} kann diesen Gipfelstand zurücksetzen`);
+              return;
+            }
+            const field = `gipfel_d${dayIdx}`;
+            const ref = weekRef();
+            try {
+              const res = await runTransaction(db, async tx => {
+                const snap = await tx.get(ref);
+                if (!snap.exists()) return { ok: true };
+                const cur = snap.data()[field];
+                if (!cur) return { ok: true };
+                if (cur.by !== myName) return { blockedBy: cur.by };
+                tx.update(ref, { [field]: deleteField() });
+                return { ok: true };
+              });
+              if (res.blockedBy) {
+                showToast(`Nur ${memberDisplayName(res.blockedBy)} kann diesen Gipfelstand zurücksetzen`, 3500, true);
+              }
+            } catch (err) {
+              console.error(err);
+              showToast('⚠️ Rückgängig machen fehlgeschlagen');
+            }
           });
           head.appendChild(badge);
         } else if (kgbCount > 0) {
